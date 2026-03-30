@@ -1,0 +1,131 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Usage:
+#   mus_player <file.mus>           - Play a raw MUS file
+#   mus_player <file.wad> <lump>    - Play a lump from a WAD (e.g., D_E1M1)
+#   mus_player <file.wad>           - List music lumps in WAD
+#   mus_player <file.mus> -o out.wav - Render to WAV file
+
+require 'gosu'
+
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'mus_player'
+
+def list_music_lumps(wad_path)
+  # Minimal WAD reading to find D_* lumps
+  File.open(wad_path, 'rb') do |f|
+    type = f.read(4)
+    num_lumps = f.read(4).unpack1('V')
+    dir_offset = f.read(4).unpack1('V')
+
+    f.seek(dir_offset)
+    lumps = num_lumps.times.map do
+      entry = f.read(16)
+      offset = entry[0, 4].unpack1('V')
+      size = entry[4, 4].unpack1('V')
+      name = entry[8, 8].unpack1('A8')
+      { name: name, offset: offset, size: size }
+    end
+
+    music = lumps.select { |l| l[:name].start_with?('D_') }
+    puts "Music lumps in #{File.basename(wad_path)}:"
+    music.each { |l| puts "  #{l[:name].ljust(10)} #{l[:size]} bytes" }
+    music
+  end
+end
+
+def read_wad_lump(wad_path, lump_name)
+  File.open(wad_path, 'rb') do |f|
+    type = f.read(4)
+    num_lumps = f.read(4).unpack1('V')
+    dir_offset = f.read(4).unpack1('V')
+
+    f.seek(dir_offset)
+    num_lumps.times do
+      entry = f.read(16)
+      offset = entry[0, 4].unpack1('V')
+      size = entry[4, 4].unpack1('V')
+      name = entry[8, 8].unpack1('A8')
+      if name == lump_name
+        f.seek(offset)
+        return f.read(size)
+      end
+    end
+  end
+  nil
+end
+
+if ARGV.empty?
+  puts "Usage:"
+  puts "  mus_player <file.mus>              Play a MUS file"
+  puts "  mus_player <file.wad> <lump>       Play lump from WAD (e.g., D_E1M1)"
+  puts "  mus_player <file.wad>              List music lumps"
+  puts "  mus_player <file> -o <out.wav>     Render to WAV"
+  exit 1
+end
+
+file = ARGV[0]
+output_idx = ARGV.index('-o')
+
+if file.end_with?('.wad') && ARGV.size == 1
+  list_music_lumps(file)
+  exit
+end
+
+# Load MUS data
+if file.end_with?('.wad')
+  lump = ARGV[1]
+  unless lump
+    puts "Specify a lump name (e.g., D_E1M1)"
+    exit 1
+  end
+  puts "Reading #{lump} from #{file}..."
+  data = read_wad_lump(file, lump)
+  unless data
+    puts "Lump #{lump} not found"
+    exit 1
+  end
+  name = lump
+else
+  puts "Reading #{file}..."
+  data = File.binread(file)
+  name = File.basename(file, '.*')
+end
+
+puts "Parsing MUS data (#{data.size} bytes)..."
+events = MusPlayer::MusParser.parse(data)
+puts "  #{events.size} events, #{events.last&.tick || 0} ticks"
+
+puts "Rendering audio..."
+t = Time.now
+renderer = MusPlayer::Renderer.new(events)
+
+if output_idx
+  # Render to file
+  wav_data = renderer.render_wav
+  out_path = ARGV[output_idx + 1] || "#{name}.wav"
+  File.binwrite(out_path, wav_data)
+  duration = wav_data.size.to_f / (MusPlayer::Renderer::SAMPLE_RATE * 2) - 44.0 / (MusPlayer::Renderer::SAMPLE_RATE * 2)
+  puts "  Rendered #{duration.round(1)}s to #{out_path} (#{wav_data.size} bytes) in #{(Time.now - t).round(2)}s"
+else
+  # Play interactively
+  wav_data = renderer.render_wav
+  elapsed = Time.now - t
+  duration = (wav_data.size - 44).to_f / (MusPlayer::Renderer::SAMPLE_RATE * 2)
+  puts "  Rendered #{duration.round(1)}s in #{elapsed.round(2)}s"
+
+  # Write temp file and play
+  require 'tmpdir'
+  tmp = File.join(Dir.tmpdir, "mus_player_#{name}.wav")
+  File.binwrite(tmp, wav_data)
+
+  puts "Playing #{name} (#{duration.round(1)}s) - press Ctrl+C to stop"
+
+  song = Gosu::Song.new(tmp)
+  song.play(true)
+
+  # Keep alive until interrupted
+  trap('INT') { puts "\nStopped."; exit }
+  loop { sleep 0.1 }
+end
