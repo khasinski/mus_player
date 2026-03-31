@@ -58,7 +58,12 @@ module MusPlayer
                 end
                 @release_level * (1.0 - release_elapsed / @release)
               else
-                envelope(@time)
+                e = envelope(@time)
+                # Auto-release when sustain is 0 and we've passed attack+decay
+                if !@released && @sustain_level == 0.0 && @time >= @attack + @decay
+                  release!
+                end
+                e
               end
 
         # Modulator oscillator
